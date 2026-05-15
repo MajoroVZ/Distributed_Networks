@@ -1,45 +1,41 @@
-from multiprocessing.managers import BaseManager
+import asyncio
 
-from Pyfhel import PyCtxt, Pyfhel
-
-
-class QueueManager(BaseManager):
-    pass
+from aioquic.asyncio import connect
+from aioquic.quic.configuration import QuicConfiguration
+from aioquic.quic.events import StreamDataReceived
 
 
-QueueManager.register("get_task_queue")
-QueueManager.register("get_result_queue")
+async def run_client():
+    # Настраиваем клиента (отключаем проверку сертификата для локальных тестов)
+    configuration = QuicConfiguration(is_client=True, verify_mode=False)
 
+    async with connect("127.0.0.1", 4433, configuration=configuration) as protocol:
+        # Создаем новый стрим
+        stream_id = protocol._quic.get_next_available_stream_id()
 
-def start_worker():
-    m = QueueManager(address=("127.0.0.1", 5000), authkey=b"secret_password")
-    m.connect()
+        task_data = b"Hello QUIC! Please compute this."
+        print(f"[*] Отправка данных: {task_data}")
 
-    tasks = m.get_task_queue()
-    results = m.get_result_queue()
+        # Отправляем данные и закрываем стрим на запись
+        protocol._quic.send_stream_data(stream_id, task_data, end_stream=False)
+        protocol.transmit()
 
-    # Получаем пакет данных
-    payload = tasks.get()
+        # Ждем ответ
+        waiter = protocol._loop.create_future()
 
-    # 1. Восстанавливаем среду вычислений
-    HE_worker = Pyfhel()
-    HE_worker.from_bytes_context(payload["context"])
-    HE_worker.from_bytes_public_key(payload["pk"])
-    HE_worker.from_bytes_relin_key(payload["rlk"])
+        # Перехватываем событие получения данных
+        original_event_received = protocol.quic_event_received
 
-    # 2. Восстанавливаем зашифрованное число
-    cx = PyCtxt(pyfhel=HE_worker, bytestring=payload["data"])
+        def patched_event_received(event):
+            if isinstance(event, StreamDataReceived) and event.stream_id == stream_id:
+                waiter.set_result(event.data)
+            original_event_received(event)
 
-    print("Worker: выполняю операцию (x + 10) * 2 в зашифрованном виде...")
+        protocol.quic_event_received = patched_event_received
 
-    # Вычисления!
-    cx += 10  # Гомоморфное сложение
-    cx *= 2  # Гомоморфное умножение
-
-    # Отправляем обратно только зашифрованные байты
-    results.put(cx.to_bytes())
-    print("Worker: результат отправлен.")
+        result = await waiter
+        print(f"[*] Ответ от сервера: {result.decode('utf-8')}")
 
 
 if __name__ == "__main__":
-    start_worker()
+    asyncio.run(run_client())
